@@ -93,20 +93,21 @@ type server struct {
 	reservations ReservationStore
 	listener     net.Listener
 
-	udpServer    *net.UDPConn
-	udpMu        sync.Mutex
-	udpSessions  map[string]*udpServerSession
+	udpServer   *net.UDPConn
+	udpMu       sync.Mutex
+	udpSessions map[string]*udpServerSession
 	// Last known UDP control address of each client, keyed by client key.
 	// Needed so the server can push inbound (public→client) UDP packets even
 	// before the client has sent any data for a given session.
-	udpClientAddrs map[string]*net.UDPAddr
-	httpServer   *http.Server
-	proxyWaiting map[string]chan net.Conn
-	proxyMu      sync.Mutex
-	httpProxy    *httpproxy.HTTPProxyServer
-	httpRequests map[httpRequestKey]chan *httpproxy.HTTPResponse
+	udpClientAddrs        map[string]*net.UDPAddr
+	httpServer            *http.Server
+	proxyWaiting          map[string]chan net.Conn
+	proxyMu               sync.Mutex
+	httpProxy             *httpproxy.HTTPProxyServer
+	httpRequests          map[httpRequestKey]chan *httpproxy.HTTPResponse
 	httpRegistrationToken string
-	httpReqMu    sync.Mutex
+	httpReqMu             sync.Mutex
+	activeHTTPStreams     int64
 
 	// Rate limiting
 	rateLimiters   map[string]*rateLimiter
@@ -134,7 +135,7 @@ type rateLimiter struct {
 
 type httpRequestKey struct {
 	session *clientSession
-	id string
+	id      string
 }
 
 type clientSession struct {
@@ -148,7 +149,10 @@ type clientSession struct {
 	protocol       string
 	publicPort     int
 	subdomain      string // For HTTP tunneling
-	generation     int64  // Client generation ID to prevent ghost sessions
+	httpStreaming  bool
+	streamMu       sync.Mutex
+	httpStreams    map[string]*incomingHTTPStream
+	generation     int64 // Client generation ID to prevent ghost sessions
 	state          *tunnel.StateMachine
 	lastSeen       time.Time
 	closeOnce      sync.Once
@@ -384,19 +388,19 @@ Licensed under FREE TO USE - NON-COMMERCIAL ONLY
 	}
 
 	srv := &server{
-		listenPort:     *portFlag,
-		publicHost:     resolvePublicHost(cfg.Server.PublicHost),
-		clients:        make(map[string]*clientSession),
-		availablePorts: make([]int, 0, publicPortEnd-publicPortStart+1),
-		usedPorts:      make(map[int]bool),
-		reservations:   resStore,
-		udpSessions:    make(map[string]*udpServerSession),
-		udpClientAddrs: make(map[string]*net.UDPAddr),
-		proxyWaiting:   make(map[string]chan net.Conn),
-		httpRequests:   make(map[httpRequestKey]chan *httpproxy.HTTPResponse),
+		listenPort:            *portFlag,
+		publicHost:            resolvePublicHost(cfg.Server.PublicHost),
+		clients:               make(map[string]*clientSession),
+		availablePorts:        make([]int, 0, publicPortEnd-publicPortStart+1),
+		usedPorts:             make(map[int]bool),
+		reservations:          resStore,
+		udpSessions:           make(map[string]*udpServerSession),
+		udpClientAddrs:        make(map[string]*net.UDPAddr),
+		proxyWaiting:          make(map[string]chan net.Conn),
+		httpRequests:          make(map[httpRequestKey]chan *httpproxy.HTTPResponse),
 		httpRegistrationToken: os.Getenv("PROXVN_HTTP_REGISTRATION_TOKEN"),
-		rateLimiters:   make(map[string]*rateLimiter),
-		connSemaphore:  make(chan struct{}, maxConnections),
+		rateLimiters:          make(map[string]*rateLimiter),
+		connSemaphore:         make(chan struct{}, maxConnections),
 	}
 
 	srv.runtimeStart = time.Now()
@@ -899,6 +903,7 @@ func (s *server) handleClient(session *clientSession, msg tunnel.Message) error 
 	session.key = key
 	session.target = msg.Target
 	session.protocol = protocol
+	session.httpStreaming = protocol == "http" && msg.HTTPStreaming
 	session.generation = msg.Generation
 	var baseDomain string
 	if protocol == "http" {
@@ -923,14 +928,15 @@ func (s *server) handleClient(session *clientSession, msg tunnel.Message) error 
 
 	// Send registration response
 	resp := tunnel.Message{
-		Type:       "registered",
-		Key:        key,
-		ClientID:   session.clientID,
-		RemotePort: session.publicPort,
-		Protocol:   session.protocol,
-		Version:    tunnel.Version,
-		Subdomain:  session.subdomain, // Include subdomain for HTTP mode
-		BaseDomain: baseDomain,
+		Type:          "registered",
+		Key:           key,
+		ClientID:      session.clientID,
+		RemotePort:    session.publicPort,
+		Protocol:      session.protocol,
+		Version:       tunnel.Version,
+		Subdomain:     session.subdomain, // Include subdomain for HTTP mode
+		BaseDomain:    baseDomain,
+		HTTPStreaming: session.httpStreaming,
 	}
 
 	if udpSecret != nil {
@@ -988,7 +994,7 @@ func (s *server) controlLoop(session *clientSession) error {
 		session.lastSeen = time.Now()
 		session.mu.Unlock()
 
-		if session.protocol == "http" && msg.Type != "ping" && msg.Type != "http_response" {
+		if session.protocol == "http" && msg.Type != "ping" && msg.Type != "http_response" && msg.Type != tunnel.HTTPStreamStart && msg.Type != tunnel.HTTPStreamChunk && msg.Type != tunnel.HTTPStreamEnd {
 			continue
 		}
 		switch msg.Type {
@@ -1007,6 +1013,10 @@ func (s *server) controlLoop(session *clientSession) error {
 		case "proxy_error":
 			// Client failed to connect to local target
 			s.cancelProxyConnection(msg.ID)
+		case tunnel.HTTPStreamStart, tunnel.HTTPStreamChunk, tunnel.HTTPStreamEnd:
+			if session.httpStreaming {
+				session.receiveHTTPStreamMessage(msg)
+			}
 		case "http_response":
 			// Handle HTTP response from client
 			go s.handleHTTPResponse(session, msg)

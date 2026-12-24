@@ -9,6 +9,20 @@ import (
 
 const Version = "7.5"
 
+// HTTP streaming is explicitly negotiated on each registered control session.
+// These messages are never replayed on reconnection.
+const (
+	HTTPStreamRequest       = "http_stream_request"
+	HTTPStreamStart         = "http_stream_start"
+	HTTPStreamChunk         = "http_stream_chunk"
+	HTTPStreamEnd           = "http_stream_end"
+	HTTPStreamAck           = "http_stream_ack"
+	HTTPStreamCancel        = "http_stream_cancel"
+	HTTPStreamChunkSize     = 32 * 1024
+	HTTPStreamMaxPerSession = 16
+	HTTPStreamMaxTotal      = 128
+)
+
 // Message is the control-plane payload exchanged between tunnel peers.
 type Message struct {
 	Type          string `json:"type"`
@@ -33,10 +47,14 @@ type Message struct {
 	Body       []byte            `json:"body,omitempty"`
 	StatusCode int               `json:"status_code,omitempty"`
 
+	// HTTP stream capability on registration and ordered credit-based chunks.
+	HTTPStreaming  bool   `json:"http_streaming,omitempty"`
+	StreamSequence uint64 `json:"stream_sequence,omitempty"`
+
 	// Security
 	RegistrationToken string `json:"registration_token,omitempty"` // Optional HTTP control registration credential
-	UDPSecret  string `json:"udp_secret,omitempty"`  // Base64 encoded AES key
-	BaseDomain string `json:"base_domain,omitempty"` // Base domain for HTTP (e.g. bacsycay.click)
+	UDPSecret         string `json:"udp_secret,omitempty"`         // Base64 encoded AES key
+	BaseDomain        string `json:"base_domain,omitempty"`        // Base domain for HTTP (e.g. bacsycay.click)
 }
 
 // NewEncoder returns a JSON encoder with HTML escaping disabled.
