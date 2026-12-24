@@ -25,18 +25,26 @@ func (session *clientSession) GetKey() string {
 
 // SendHTTPRequest sends an HTTP request through the tunnel and waits for response
 func (session *clientSession) SendHTTPRequest(req *httpproxy.HTTPRequest) (*httpproxy.HTTPResponse, error) {
+	if session.state.Get() != tunnel.StateActive {
+		return nil, fmt.Errorf("HTTP tunnel is not active")
+	}
 	// Create response channel
 	respCh := make(chan *httpproxy.HTTPResponse, 1)
+	requestKey := httpRequestKey{session: session, id: req.ID}
 
 	// Register response channel in server's map
 	session.server.httpReqMu.Lock()
-	session.server.httpRequests[req.ID] = respCh
+	if _, exists := session.server.httpRequests[requestKey]; exists {
+		session.server.httpReqMu.Unlock()
+		return nil, fmt.Errorf("duplicate HTTP request")
+	}
+	session.server.httpRequests[requestKey] = respCh
 	session.server.httpReqMu.Unlock()
 
 	// Clean up on return
 	defer func() {
 		session.server.httpReqMu.Lock()
-		delete(session.server.httpRequests, req.ID)
+		delete(session.server.httpRequests, requestKey)
 		session.server.httpReqMu.Unlock()
 	}()
 
@@ -126,75 +134,38 @@ func (s *server) initHTTPProxy(cfg *config.Config) {
 	time.Sleep(100 * time.Millisecond)
 }
 
-// registerHTTPClient registers a client for HTTP tunneling
+// registerHTTPClient always allocates a fresh in-memory lease for this connection.
+// No SQLite subdomain reservations or public TCP/UDP port are needed for HTTP.
 func (s *server) registerHTTPClient(session *clientSession) error {
 	if s.httpProxy == nil {
 		return fmt.Errorf("HTTP proxy not available")
 	}
-
-	subdomain := session.subdomain
-	var err error
-
-	// If client requested a subdomain, check if it's reserved for them or free
-	if subdomain != "" {
-		// Verify reservation status on store
-		reservedByOther, err := s.reservations.IsSubdomainReservedByOther(subdomain, session.key)
-		if err == nil && reservedByOther {
-			log.Printf("[server] Subdomain %s is reserved by another client", subdomain)
-			subdomain = ""
-		}
+	label, err := s.httpProxy.AllocateClient(session)
+	if err != nil {
+		return err
 	}
-
-	// If no subdomain requested or it was reserved by someone else, check if they have a reserved subdomain
-	if subdomain == "" {
-		reservedSub, exists, err := s.reservations.GetReservedSubdomain(session.key)
-		if err == nil && exists && reservedSub != "" {
-			subdomain = reservedSub
-		}
-	}
-
-	// Generate unique subdomain if still empty
-	if subdomain == "" {
-		subdomain, err = httpproxy.GenerateSubdomain()
-		if err != nil {
-			return fmt.Errorf("failed to generate subdomain: %w", err)
-		}
-	}
-
-	// Register with HTTP proxy
-	if err := s.httpProxy.RegisterClient(subdomain, session); err != nil {
-		log.Printf("[server] Subdomain %s registration failed: %v. Generating random subdomain...", subdomain, err)
-		subdomain, err = httpproxy.GenerateSubdomain()
-		if err != nil {
-			return fmt.Errorf("failed to generate subdomain: %w", err)
-		}
-		if err := s.httpProxy.RegisterClient(subdomain, session); err != nil {
-			return err
-		}
-	}
-
-	session.subdomain = subdomain
+	session.subdomain = label
 	return nil
 }
 
-// unregisterHTTPClient removes a client from HTTP tunneling
 func (s *server) unregisterHTTPClient(session *clientSession) {
 	if s.httpProxy != nil && session.subdomain != "" {
-		s.httpProxy.UnregisterClient(session.subdomain)
+		s.httpProxy.UnregisterClient(session.subdomain, session)
 	}
 }
 
 // handleHTTPResponse handles HTTP response from client
-func (s *server) handleHTTPResponse(msg tunnel.Message) {
+func (s *server) handleHTTPResponse(session *clientSession, msg tunnel.Message) {
+	requestKey := httpRequestKey{session: session, id: msg.ID}
 	s.httpReqMu.Lock()
-	respCh, exists := s.httpRequests[msg.ID]
+	respCh, exists := s.httpRequests[requestKey]
 	if exists {
-		delete(s.httpRequests, msg.ID)
+		delete(s.httpRequests, requestKey)
 	}
 	s.httpReqMu.Unlock()
 
 	if !exists {
-		log.Printf("[http] Received response for unknown request ID: %s", msg.ID)
+		log.Printf("[http] Ignored response for unknown or foreign request")
 		return
 	}
 

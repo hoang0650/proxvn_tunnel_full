@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -103,7 +104,8 @@ type server struct {
 	proxyWaiting map[string]chan net.Conn
 	proxyMu      sync.Mutex
 	httpProxy    *httpproxy.HTTPProxyServer
-	httpRequests map[string]chan *httpproxy.HTTPResponse
+	httpRequests map[httpRequestKey]chan *httpproxy.HTTPResponse
+	httpRegistrationToken string
 	httpReqMu    sync.Mutex
 
 	// Rate limiting
@@ -128,6 +130,11 @@ type rateLimiter struct {
 	httpRequests  *rate.Limiter
 	udpSessions   *rate.Limiter
 	lastSeen      time.Time
+}
+
+type httpRequestKey struct {
+	session *clientSession
+	id string
 }
 
 type clientSession struct {
@@ -386,7 +393,8 @@ Licensed under FREE TO USE - NON-COMMERCIAL ONLY
 		udpSessions:    make(map[string]*udpServerSession),
 		udpClientAddrs: make(map[string]*net.UDPAddr),
 		proxyWaiting:   make(map[string]chan net.Conn),
-		httpRequests:   make(map[string]chan *httpproxy.HTTPResponse),
+		httpRequests:   make(map[httpRequestKey]chan *httpproxy.HTTPResponse),
+		httpRegistrationToken: os.Getenv("PROXVN_HTTP_REGISTRATION_TOKEN"),
 		rateLimiters:   make(map[string]*rateLimiter),
 		connSemaphore:  make(chan struct{}, maxConnections),
 	}
@@ -735,7 +743,9 @@ func (s *server) startUDPServer(port int) error {
 }
 
 func (s *server) handleConnection(conn net.Conn) {
-	// Don't close immediately here, responsibility passed to handlers
+	// Don't close immediately here, responsibility passed to handlers.
+	// Bound the TLS/registration read so an incomplete handshake cannot hold a slot forever.
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 
 	br := bufio.NewReader(conn)
 	// Peek to see if it's empty or closed
@@ -758,6 +768,7 @@ func (s *server) handleConnection(conn net.Conn) {
 		return
 	}
 
+	_ = conn.SetReadDeadline(time.Time{})
 	if msg.Type == "register" {
 		// New client session
 		session := &clientSession{
@@ -811,79 +822,95 @@ func (s *server) handleClient(session *clientSession, msg tunnel.Message) error 
 	clientID := strings.TrimSpace(msg.ClientID)
 	if clientID == "" {
 		if strings.TrimSpace(msg.Key) != "" {
-			clientID = fmt.Sprintf("client-%s", strings.TrimSpace(msg.Key)[:8])
+			key := strings.TrimSpace(msg.Key)
+			clientID = fmt.Sprintf("client-%s", key[:min(8, len(key))])
 		} else {
 			clientID = "client-unknown"
 		}
 	}
 
-	// Force disconnect old session of same clientID if exists and newer generation ID is received
-	s.clientsMu.Lock()
-	oldSession, exists := s.clients[clientID]
-	s.clientsMu.Unlock()
-
-	if exists && oldSession != nil {
-		if msg.Generation <= oldSession.generation {
-			log.Printf("[server] Rejecting registration from client %s with older/same generation %d <= %d", clientID, msg.Generation, oldSession.generation)
-			return fmt.Errorf("stale generation ID %d", msg.Generation)
-		}
-
-		log.Printf("[server] Client ID %s is reconnecting with newer generation %d (closing old session generation %d)", clientID, msg.Generation, oldSession.generation)
-
-		s.unregisterHTTPClient(oldSession)
-		_ = oldSession.state.TransitionTo(tunnel.StateClosed)
-		oldSession.Close()
-
-		if oldSession.publicPort > 0 {
-			_ = s.reservations.ReservePort(oldSession.key, oldSession.publicPort, 5*time.Minute)
-			s.releasePort(oldSession.publicPort)
-		}
-		if oldSession.protocol == "http" && oldSession.subdomain != "" {
-			_ = s.reservations.ReserveSubdomain(oldSession.key, oldSession.subdomain, 5*time.Minute)
-		}
-
-		time.Sleep(50 * time.Millisecond)
+	protocol := strings.ToLower(strings.TrimSpace(msg.Protocol))
+	if protocol == "" {
+		protocol = "tcp"
 	}
-
-	_ = session.state.TransitionTo(tunnel.StateRegistering)
-
-	// Generate key if not provided
+	if protocol != "http" && protocol != "tcp" && protocol != "udp" {
+		return fmt.Errorf("unsupported tunnel protocol")
+	}
 	key := strings.TrimSpace(msg.Key)
-	if key == "" {
-		var err error
+	if protocol == "http" {
+		// A scoped registration secret is optional for legacy local deployments, but
+		// required by the wildcard ingress deployment guide. It never reaches the HTTP request path.
+		if s.httpRegistrationToken != "" && subtle.ConstantTimeCompare([]byte(s.httpRegistrationToken), []byte(msg.RegistrationToken)) != 1 {
+			return fmt.Errorf("HTTP tunnel registration unauthorized")
+		}
+		// HTTP registrations are separate sessions even when the same client display ID is reused.
+		// Ignore caller-provided session keys, requested ports and hostnames.
+		sessionID, err := tunnel.GenerateID()
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(msg.ClientID) == "" || len(clientID) > 80 || strings.ContainsAny(clientID, "\r\n\t") {
+			clientID = "http"
+		}
+		clientID = clientID + "-" + sessionID
 		key, err = tunnel.GenerateID()
 		if err != nil {
-			return fmt.Errorf("failed to generate key: %w", err)
+			return err
+		}
+	} else {
+		// Existing TCP/UDP reconnect semantics are deliberately unchanged.
+		s.clientsMu.Lock()
+		oldSession, exists := s.clients[clientID]
+		s.clientsMu.Unlock()
+
+		if exists && oldSession != nil {
+			if oldSession.protocol == "http" {
+				return fmt.Errorf("client ID is assigned to an active HTTP session")
+			}
+			if msg.Generation <= oldSession.generation {
+				log.Printf("[server] Rejecting registration from client %s with older/same generation %d <= %d", clientID, msg.Generation, oldSession.generation)
+				return fmt.Errorf("stale generation ID %d", msg.Generation)
+			}
+
+			log.Printf("[server] Client ID %s is reconnecting with newer generation %d (closing old session generation %d)", clientID, msg.Generation, oldSession.generation)
+
+			s.unregisterHTTPClient(oldSession)
+			_ = oldSession.state.TransitionTo(tunnel.StateClosed)
+			oldSession.Close()
+
+			if oldSession.publicPort > 0 {
+				_ = s.reservations.ReservePort(oldSession.key, oldSession.publicPort, 5*time.Minute)
+				s.releasePort(oldSession.publicPort)
+			}
+
+			time.Sleep(50 * time.Millisecond)
+		}
+		if key == "" {
+			var err error
+			key, err = tunnel.GenerateID()
+			if err != nil {
+				return fmt.Errorf("failed to generate key: %w", err)
+			}
 		}
 	}
-
-	// Assign public port (try to honor requested port for reconnecting clients)
-	publicPort := s.getNextPublicPort(key, msg.RequestedPort)
+	_ = session.state.TransitionTo(tunnel.StateRegistering)
 
 	session.clientID = clientID
 	session.key = key
 	session.target = msg.Target
-	session.protocol = strings.ToLower(strings.TrimSpace(msg.Protocol))
-	if session.protocol == "" {
-		session.protocol = "tcp"
-	}
-	session.publicPort = publicPort
+	session.protocol = protocol
 	session.generation = msg.Generation
-
-	// Register client
-	s.addClient(session)
-
-	// For HTTP protocol, assign subdomain
 	var baseDomain string
-	if session.protocol == "http" {
+	if protocol == "http" {
+		// HTTP ingress needs only a unique hostname, never a TCP/UDP port reservation.
 		if err := s.registerHTTPClient(session); err != nil {
-			log.Printf("[server] Failed to register HTTP client: %v", err)
 			return fmt.Errorf("HTTP tunneling unavailable: %w", err)
 		}
-		if s.httpProxy != nil {
-			baseDomain = s.httpProxy.GetBaseDomain()
-		}
+		baseDomain = s.httpProxy.GetBaseDomain()
+	} else {
+		session.publicPort = s.getNextPublicPort(key, msg.RequestedPort)
 	}
+	s.addClient(session)
 
 	// Generate UDP encryption key
 	udpSecret, err := tunnel.GenerateKey()
@@ -899,7 +926,7 @@ func (s *server) handleClient(session *clientSession, msg tunnel.Message) error 
 		Type:       "registered",
 		Key:        key,
 		ClientID:   session.clientID,
-		RemotePort: publicPort,
+		RemotePort: session.publicPort,
 		Protocol:   session.protocol,
 		Version:    tunnel.Version,
 		Subdomain:  session.subdomain, // Include subdomain for HTTP mode
@@ -910,9 +937,11 @@ func (s *server) handleClient(session *clientSession, msg tunnel.Message) error 
 		resp.UDPSecret = base64.StdEncoding.EncodeToString(udpSecret)
 	}
 
+	_ = session.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if err := session.enc.Encode(resp); err != nil {
 		return fmt.Errorf("failed to send registration response: %w", err)
 	}
+	_ = session.conn.SetWriteDeadline(time.Time{})
 
 	if session.protocol == "http" {
 		logDomain := baseDomain
@@ -923,7 +952,7 @@ func (s *server) handleClient(session *clientSession, msg tunnel.Message) error 
 			session.clientID, session.subdomain, logDomain, session.target)
 	} else {
 		log.Printf("[server] client %s registered, public port %d, protocol %s, target %s",
-			session.clientID, publicPort, session.protocol, session.target)
+			session.clientID, session.publicPort, session.protocol, session.target)
 	}
 
 	_ = session.state.TransitionTo(tunnel.StateActive)
@@ -959,6 +988,9 @@ func (s *server) controlLoop(session *clientSession) error {
 		session.lastSeen = time.Now()
 		session.mu.Unlock()
 
+		if session.protocol == "http" && msg.Type != "ping" && msg.Type != "http_response" {
+			continue
+		}
 		switch msg.Type {
 		case "ping":
 			if err := session.enc.Encode(tunnel.Message{Type: "pong"}); err != nil {
@@ -977,7 +1009,7 @@ func (s *server) controlLoop(session *clientSession) error {
 			s.cancelProxyConnection(msg.ID)
 		case "http_response":
 			// Handle HTTP response from client
-			go s.handleHTTPResponse(msg)
+			go s.handleHTTPResponse(session, msg)
 		default:
 			log.Printf("[server] unknown message type: %s", msg.Type)
 		}
@@ -1645,19 +1677,13 @@ func (s *server) removeClient(session *clientSession) {
 			log.Printf("[server] Reserved port %d for client %s (key: %s) for 5 minutes",
 				session.publicPort, session.clientID, session.key)
 		}
-		if session.protocol == "http" && session.subdomain != "" && session.key != "" {
-			_ = s.reservations.ReserveSubdomain(session.key, session.subdomain, 5*time.Minute)
-			log.Printf("[server] Reserved subdomain %s for client %s (key: %s) for 5 minutes",
-				session.subdomain, session.clientID, session.key)
-		}
+
 	}
 	s.clientsMu.Unlock()
 
 	// Always ensure this specific session is closed
 	// Unregister from HTTP proxy if applicable
-	if existingSession == session {
-		s.unregisterHTTPClient(session)
-	}
+	s.unregisterHTTPClient(session)
 	session.Close()
 }
 
@@ -1964,9 +1990,7 @@ func (s *server) Shutdown(db *database.Database) {
 		if client.publicPort > 0 && client.key != "" {
 			_ = s.reservations.ReservePort(client.key, client.publicPort, 5*time.Minute)
 		}
-		if client.protocol == "http" && client.subdomain != "" && client.key != "" {
-			_ = s.reservations.ReserveSubdomain(client.key, client.subdomain, 5*time.Minute)
-		}
+		s.unregisterHTTPClient(client)
 		client.Close()
 	}
 	s.clientsMu.Unlock()

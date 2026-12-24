@@ -375,11 +375,19 @@ func (c *client) run() error {
 func (c *client) connectControl() error {
 	// Connect with TLS (certificate verification skipped by default)
 	tlsConfig := c.buildTLSConfig()
-	conn, err := tls.Dial("tcp", c.serverAddr, tlsConfig)
+	registrationToken := ""
+	if c.protocol == "http" {
+		registrationToken = os.Getenv("PROXVN_HTTP_REGISTRATION_TOKEN")
+		if registrationToken != "" && len(c.certFingerprint) != 64 {
+			return fmt.Errorf("HTTP registration token requires a verified SHA-256 certificate pin")
+		}
+	}
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", c.serverAddr, tlsConfig)
 	if err != nil {
 		return err
 	}
 
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 	c.closeOnce = sync.Once{}
 	c.done = make(chan struct{})
 	c.trafficQuit = make(chan struct{})
@@ -435,10 +443,14 @@ func (c *client) connectControl() error {
 		Protocol:   c.protocol,
 		Generation: c.generation,
 		Subdomain:  c.subdomain,
+		RegistrationToken: registrationToken,
 	}
 
 	// If reconnecting and we had a port before, request the same port
-	if c.remotePort > 0 {
+	if c.protocol == "http" {
+		register.Key = ""
+		register.Subdomain = ""
+	} else if c.remotePort > 0 {
 		register.RequestedPort = c.remotePort
 	}
 
@@ -452,8 +464,12 @@ func (c *client) connectControl() error {
 	}
 	if resp.Type != "registered" {
 		_ = c.state.TransitionTo(tunnel.StateClosed)
-		return fmt.Errorf("đăng ký thất bại: %+v", resp)
+		return fmt.Errorf("tunnel registration rejected")
 	}
+	if c.protocol == "http" && (resp.Subdomain == "" || resp.BaseDomain == "") {
+		return fmt.Errorf("HTTP registration missing public hostname")
+	}
+	_ = conn.SetDeadline(time.Time{})
 	_ = c.state.TransitionTo(tunnel.StateActive)
 	go c.replayQueuedMessages()
 	if strings.TrimSpace(resp.Key) != "" {
