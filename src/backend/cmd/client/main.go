@@ -99,6 +99,8 @@ type client struct {
 	dataMu           sync.Mutex
 	lastServerData   time.Time
 	lastBackendData  time.Time
+	streamMu         sync.Mutex
+	httpStreams      map[string]*outgoingHTTPStream
 	totalUDPSessions uint64
 	udpSecret        []byte // Key for UDP encryption
 }
@@ -436,14 +438,15 @@ func (c *client) connectControl() error {
 	_ = c.state.TransitionTo(tunnel.StateRegistering)
 
 	register := tunnel.Message{
-		Type:       "register",
-		Key:        c.key,
-		ClientID:   c.clientID,
-		Target:     c.localAddr,
-		Protocol:   c.protocol,
-		Generation: c.generation,
-		Subdomain:  c.subdomain,
+		Type:              "register",
+		Key:               c.key,
+		ClientID:          c.clientID,
+		Target:            c.localAddr,
+		Protocol:          c.protocol,
+		Generation:        c.generation,
+		Subdomain:         c.subdomain,
 		RegistrationToken: registrationToken,
+		HTTPStreaming:     c.protocol == "http",
 	}
 
 	// If reconnecting and we had a port before, request the same port
@@ -553,6 +556,12 @@ func (c *client) receiveLoop() error {
 			_ = c.enc.Encode(tunnel.Message{Type: "pong"})
 		case "pong":
 			c.recordPingReply()
+		case tunnel.HTTPStreamRequest:
+			c.startHTTPStream(msg, c.enc, c.control, c.done)
+		case tunnel.HTTPStreamAck:
+			c.ackHTTPStream(msg)
+		case tunnel.HTTPStreamCancel:
+			c.cancelHTTPStream(msg.ID)
 		case "http_request":
 			// Handle HTTP request
 			go c.handleHTTPRequest(msg)
@@ -1399,6 +1408,7 @@ func (c *client) reportProxyError(id string, err error) {
 }
 
 func (c *client) closeControl() {
+	c.cancelAllHTTPStreams()
 	c.closeOnce.Do(func() {
 		close(c.done)
 	})

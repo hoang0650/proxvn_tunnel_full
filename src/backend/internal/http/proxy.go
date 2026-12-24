@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -27,6 +28,12 @@ type ClientSession interface {
 	GetID() string
 	GetKey() string
 	SendHTTPRequest(req *HTTPRequest) (*HTTPResponse, error)
+}
+
+// StreamingClientSession is optional for compatibility with older peers.
+type StreamingClientSession interface {
+	SupportsHTTPStreaming() bool
+	StreamHTTPRequest(context.Context, *HTTPRequest, http.ResponseWriter) (bool, error)
 }
 
 // HTTPProxyServer handles HTTPS requests and routes them to appropriate tunnels
@@ -266,6 +273,21 @@ func (p *HTTPProxyServer) handleRequest(w http.ResponseWriter, r *http.Request) 
 		Path:    r.URL.String(),
 		Headers: headers,
 		Body:    body,
+	}
+
+	// MJPEG is an unbounded response, never use the legacy buffered protocol.
+	// Explicit Accept or the Camera Agent's /stream endpoint selects streaming.
+	if r.Method == http.MethodGet && (strings.Contains(strings.ToLower(r.Header.Get("Accept")), "multipart/x-mixed-replace") || r.URL.Path == "/stream") {
+		streamer, ok := client.(StreamingClientSession)
+		if !ok || !streamer.SupportsHTTPStreaming() {
+			http.Error(w, "HTTP streaming requires an updated tunnel client", http.StatusNotImplemented)
+			return
+		}
+		started, err := streamer.StreamHTTPRequest(r.Context(), tunnelReq, w)
+		if err != nil && !started && r.Context().Err() == nil {
+			http.Error(w, "Unable to start HTTP stream", http.StatusBadGateway)
+		}
+		return
 	}
 
 	// Send request through tunnel
