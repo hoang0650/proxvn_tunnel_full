@@ -189,3 +189,43 @@ docker compose pull && docker compose up -d --build   # nâng cấp
 
 Gia hạn chứng chỉ: lặp lại bước 5 (hoặc cron `certbot renew`) rồi
 `docker compose restart proxvn-server`.
+
+
+## Per-session HTTP subdomains behind Dokploy / Traefik (PHHotel)
+
+Each successful HTTP control registration now receives a server-generated 32-hex-digit
+hostname. Two simultaneous sessions can use the same installation label without
+sharing a URL. A reconnect is a new session with a new URL. Disconnect, idle timeout
+or shutdown removes the active route; unknown/retired names return 404. HTTP does
+not reserve a TCP/UDP port or reuse a SQLite subdomain reservation.
+
+For automatic HTTPS reachability without creating a domain for every session:
+
+1. Configure **only** the dedicated DNS namespace `*.tunnel.phgrouptechs.com`
+   to resolve to the existing Dokploy ingress. Keep the control host
+   `proxvn.phgrouptechs.com:8882` separate. Do not wildcard the entire parent domain.
+2. Provision a trusted wildcard certificate for `*.tunnel.phgrouptechs.com`
+   with DNS-01 (wildcard certificates cannot use HTTP-01). Keep certificates,
+   keys and the control TLS fingerprint persistent; no insecure TLS fallback.
+3. Configure a single TLS ingress rule matching one generated DNS label, e.g.
+   `HostRegexp` with the regular expression `^[a-f0-9]{32}\.tunnel\.phgrouptechs\.com$`
+   in Traefik v3 rule syntax, forwarding to the **existing ProxVN HTTP proxy**
+   listener (not the dashboard, camera LAN or TCP control port). The specific
+   listener/port and certificate resolver must match the actual Dokploy setup.
+   Keep `HTTP_DOMAIN=tunnel.phgrouptechs.com` in ProxVN configuration.
+4. Before enabling this ingress, configure a high-entropy private
+   `PROXVN_HTTP_REGISTRATION_TOKEN` on the server and authorized clients.
+   Rebuild/update the ProxVN client (older binaries cannot send the token),
+   continue strict certificate pinning, and distribute the secret privately
+   in each installation's `.env`, never in ZIPs, logs or the public URL.
+   Empty token preserves legacy behavior; do not use that mode for new public ingress.
+   This is separate from each Camera Agent's mandatory `CAMERA_AGENT_TOKEN`.
+5. Validate with two synthetic agents: different URLs; wrong token rejected;
+   unknown URL and closed session 404; an authenticated active agent `/health`
+   responds over trusted TLS; unauthenticated camera routes must return 401.
+   Only then update saved PHHotel Agent URLs if they changed. Do not expose camera
+   RTSP or local Agent ports directly, and never disable Agent authentication.
+
+These are deployment prerequisites, not automatic changes to DNS/Dokploy. Do not
+apply a wildcard ingress or restart shared production tunnels without explicit
+operational approval. Keep the old exact-host route until migration is verified.

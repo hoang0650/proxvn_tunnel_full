@@ -34,6 +34,7 @@ type Message struct {
 	StatusCode int               `json:"status_code,omitempty"`
 
 	// Security
+	RegistrationToken string `json:"registration_token,omitempty"` // Optional HTTP control registration credential
 	UDPSecret  string `json:"udp_secret,omitempty"`  // Base64 encoded AES key
 	BaseDomain string `json:"base_domain,omitempty"` // Base domain for HTTP (e.g. bacsycay.click)
 }

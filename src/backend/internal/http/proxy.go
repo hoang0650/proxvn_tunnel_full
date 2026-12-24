@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	subdomainLength = 6
+	subdomainLength = 32
 	readTimeout     = 30 * time.Second
 	writeTimeout    = 30 * time.Second
 )
@@ -77,7 +77,7 @@ func NewHTTPProxyServer(certFile, keyFile, baseDomain string, httpPort int) *HTT
 		subdomains:  make(map[string]ClientSession),
 		certFile:    certFile,
 		keyFile:     keyFile,
-		baseDomain:  baseDomain,
+		baseDomain:  strings.ToLower(strings.TrimSuffix(strings.TrimSpace(baseDomain), ".")),
 		httpPort:    httpPort,
 		frontendDir: frontendDir,
 		binDir:      binDir,
@@ -86,39 +86,48 @@ func NewHTTPProxyServer(certFile, keyFile, baseDomain string, httpPort int) *HTT
 
 // GenerateSubdomain creates a random subdomain string
 func GenerateSubdomain() (string, error) {
-	bytes := make([]byte, subdomainLength/2+1)
+	bytes := make([]byte, subdomainLength/2)
 	if _, err := rand.Read(bytes); err != nil {
 		return "", err
 	}
 
 	// Convert to hex and take only alphanumeric characters
-	subdomain := hex.EncodeToString(bytes)[:subdomainLength]
+	subdomain := hex.EncodeToString(bytes)
 	return subdomain, nil
 }
 
-// RegisterClient registers a client with a subdomain
-func (p *HTTPProxyServer) RegisterClient(subdomain string, client ClientSession) error {
+// AllocateClient atomically binds a fresh, cryptographically random label to one live session.
+// Neither a client-requested hostname nor a prior reservation can claim another session's URL.
+func (p *HTTPProxyServer) AllocateClient(client ClientSession) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	if _, exists := p.subdomains[subdomain]; exists {
-		return fmt.Errorf("subdomain %s already registered", subdomain)
+	for attempt := 0; attempt < 16; attempt++ {
+		label, err := GenerateSubdomain()
+		if err != nil {
+			return "", err
+		}
+		if _, exists := p.subdomains[label]; exists {
+			continue
+		}
+		p.subdomains[label] = client
+		log.Printf("[http] Registered subdomain: %s.%s for client %s", label, p.baseDomain, client.GetID())
+		return label, nil
 	}
-
-	p.subdomains[subdomain] = client
-	log.Printf("[http] Registered subdomain: %s.%s for client %s", subdomain, p.baseDomain, client.GetID())
-	return nil
+	return "", fmt.Errorf("could not allocate a unique HTTP tunnel subdomain")
 }
 
-// UnregisterClient removes a client's subdomain
-func (p *HTTPProxyServer) UnregisterClient(subdomain string) {
+// UnregisterClient only removes the exact owner of an active lease. A stale session
+// cannot revoke another session's route, including during reconnect/shutdown.
+func (p *HTTPProxyServer) UnregisterClient(subdomain string, owner ClientSession) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	if client, exists := p.subdomains[subdomain]; exists {
-		delete(p.subdomains, subdomain)
-		log.Printf("[http] Unregistered subdomain: %s.%s for client %s", subdomain, p.baseDomain, client.GetID())
+	client, exists := p.subdomains[subdomain]
+	if !exists || owner == nil || client.GetID() != owner.GetID() || client.GetKey() != owner.GetKey() {
+		return false
 	}
+	delete(p.subdomains, subdomain)
+	log.Printf("[http] Unregistered subdomain: %s.%s for client %s", subdomain, p.baseDomain, client.GetID())
+	return true
 }
 
 // Start starts the HTTPS proxy server on configured port
@@ -231,7 +240,7 @@ func (p *HTTPProxyServer) handleRequest(w http.ResponseWriter, r *http.Request) 
 	p.mu.RUnlock()
 
 	if !exists {
-		http.Error(w, fmt.Sprintf("Tunnel not found for subdomain: %s", subdomain), http.StatusBadGateway)
+		http.Error(w, "Tunnel not found", http.StatusNotFound)
 		return
 	}
 
@@ -290,6 +299,7 @@ func (p *HTTPProxyServer) isMainDomain(host string) bool {
 	}
 
 	// Check if it's the main domain or www subdomain
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	return host == p.baseDomain || host == "www."+p.baseDomain
 }
 
@@ -367,6 +377,7 @@ func (p *HTTPProxyServer) extractSubdomain(host string) string {
 		host = host[:idx]
 	}
 
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	// Check if it matches our domain
 	suffix := "." + p.baseDomain
 	if !strings.HasSuffix(host, suffix) {
@@ -376,7 +387,10 @@ func (p *HTTPProxyServer) extractSubdomain(host string) string {
 	// Extract subdomain
 	subdomain := strings.TrimSuffix(host, suffix)
 
-	// Validate subdomain (only alphanumeric and hyphens)
+	// A single valid DNS label only. Nested names cannot be routed.
+	if len(subdomain) == 0 || len(subdomain) > 63 || strings.HasPrefix(subdomain, "-") || strings.HasSuffix(subdomain, "-") {
+		return ""
+	}
 	for _, ch := range subdomain {
 		if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
 			return ""
